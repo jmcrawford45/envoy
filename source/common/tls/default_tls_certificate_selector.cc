@@ -19,6 +19,11 @@ bool keyPreferenceEnabled() {
   return Runtime::runtimeFeatureEnabled("envoy.reloadable_features.tls_certificate_key_preference");
 }
 
+// Read for each handshake, so that turning the guard off applies to existing contexts.
+bool sslCredentialEnabled() {
+  return Runtime::runtimeFeatureEnabled("envoy.reloadable_features.tls_use_ssl_credential");
+}
+
 } // namespace
 
 DefaultTlsCertificateSelector::DefaultTlsCertificateSelector(
@@ -157,9 +162,10 @@ DefaultTlsCertificateSelector::selectTlsContext(const SSL_CLIENT_HELLO& ssl_clie
   const Ssl::PkeyTypeVector client_key_types =
       key_preference ? server_ctx_.getClientKeyTypes(ssl_client_hello) : Ssl::PkeyTypeVector{};
 
+  const std::vector<TlsContextRef>* selected_from = nullptr;
   auto [selected_ctx, ocsp_staple_action] =
       findTlsContextImpl(sni, client_ecdsa_capabilities, client_key_types, client_ocsp_capable,
-                         key_preference, nullptr);
+                         key_preference, nullptr, &selected_from);
 
   auto stats = server_ctx_.stats();
   if (client_ocsp_capable) {
@@ -181,8 +187,35 @@ DefaultTlsCertificateSelector::selectTlsContext(const SSL_CLIENT_HELLO& ssl_clie
     break;
   }
 
-  return {Ssl::SelectionResult::SelectionStatus::Success, &selected_ctx,
-          ocsp_staple_action == Ssl::OcspStapleAction::Staple};
+  const bool staple = ocsp_staple_action == Ssl::OcspStapleAction::Staple;
+  Ssl::SelectionResult result{Ssl::SelectionResult::SelectionStatus::Success, &selected_ctx, staple};
+  if (!staple && sslCredentialEnabled()) {
+    result.credential_candidates = credentialCandidates(selected_ctx, selected_from);
+  }
+  return result;
+}
+
+std::vector<const Ssl::TlsContext*> DefaultTlsCertificateSelector::credentialCandidates(
+    const Ssl::TlsContext& selected_ctx, const std::vector<TlsContextRef>* selected_from) {
+  std::vector<const Ssl::TlsContext*> candidates;
+#ifdef ENVOY_SSL_CREDENTIAL_SUPPORTED
+  // Only certificates that the client was found to support are offered alongside each other, so
+  // the fallback for clients that support none of a name's certificates is served as before. All
+  // certificates with credentials have the TLS parameters of the context, and no OCSP staple, so
+  // any of them may share the connection of the selected one.
+  if (selected_from == nullptr || selected_ctx.credential_ == nullptr) {
+    return candidates;
+  }
+  for (const Ssl::TlsContext& ctx : *selected_from) {
+    if (ctx.credential_ != nullptr) {
+      candidates.push_back(&ctx);
+    }
+  }
+#else
+  UNREFERENCED_PARAMETER(selected_ctx);
+  UNREFERENCED_PARAMETER(selected_from);
+#endif
+  return candidates;
 }
 
 Ssl::OcspStapleAction
@@ -240,7 +273,12 @@ std::pair<const Ssl::TlsContext&, Ssl::OcspStapleAction>
 DefaultTlsCertificateSelector::findTlsContextImpl(
     absl::string_view sni, const Ssl::CurveNIDVector& client_ecdsa_capabilities,
     const Ssl::PkeyTypeVector& client_key_types, bool client_ocsp_capable, bool key_preference,
-    bool* cert_matched_sni) {
+    bool* cert_matched_sni, const std::vector<TlsContextRef>** selected_from) {
+  const std::vector<TlsContextRef>* unused_selected_from = nullptr;
+  if (selected_from == nullptr) {
+    selected_from = &unused_selected_from;
+  }
+  *selected_from = nullptr;
   bool unused = false;
   if (cert_matched_sni == nullptr) {
     // Avoid need for nullptr checks when this is set.
@@ -284,6 +322,7 @@ DefaultTlsCertificateSelector::findTlsContextImpl(
       if (action != Ssl::OcspStapleAction::Fail && supports_key(ctx)) {
         selected_ctx = &ctx;
         ocsp_staple_action = action;
+        *selected_from = &contexts;
         return true;
       }
     }

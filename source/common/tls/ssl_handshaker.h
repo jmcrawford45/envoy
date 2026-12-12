@@ -93,6 +93,9 @@ public:
   }
   void onCertificateSelectionCompleted(OptRef<const Ssl::TlsContext> selected_ctx, bool staple,
                                        bool async) override;
+  void onCertificateCandidatesSelected(const Ssl::TlsContext& selected_ctx,
+                                       const std::vector<const Ssl::TlsContext*>& candidates,
+                                       bool async) override;
   Ssl::CertificateSelectionStatus certificateSelectionResult() const override {
     return cert_selection_result_;
   }
@@ -108,6 +111,12 @@ public:
   uint16_t localSignatureAlgorithm() const override { return local_signature_algorithm_; }
 
 private:
+  // Applies the SSL_CTX and TLS parameters of `selected_ctx` to the connection. Returns false, with
+  // the selection failed, if the parameters cannot be applied.
+  bool applySelectedContext(const Ssl::TlsContext& selected_ctx);
+  // Resumes the handshake if the selection completed asynchronously.
+  void completeCertificateSelection(bool async);
+
   Envoy::Ssl::ClientValidationStatus certificate_validation_status_{
       Envoy::Ssl::ClientValidationStatus::NotValidated};
   SslHandshakerImpl& ssl_handshaker_;

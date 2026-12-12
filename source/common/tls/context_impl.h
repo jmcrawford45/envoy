@@ -39,6 +39,11 @@ namespace Envoy {
 #error Envoy requires BoringSSL
 #endif
 
+// BoringSSL's SSL_CREDENTIAL API, which the OpenSSL compatibility layer does not provide.
+#ifndef ENVOY_SSL_OPENSSL
+#define ENVOY_SSL_CREDENTIAL_SUPPORTED 1
+#endif
+
 namespace Ssl {
 
 const int EC_CURVE_INVALID_NID = -1;
@@ -83,6 +88,21 @@ struct TlsContext {
   // entries stay reusable by sibling contexts and the next xDS generation.
   Extensions::TransportSockets::Tls::CertChainSharedPtr shared_cert_chain_;
   Extensions::TransportSockets::Tls::PrivateKeySharedPtr shared_private_key_;
+
+#ifdef ENVOY_SSL_CREDENTIAL_SUPPORTED
+  // This certificate's chain and key as an SSL_CREDENTIAL, for connections on which BoringSSL
+  // selects among several certificates (see SelectionResult::credential_candidates). The
+  // certificate is also installed on ssl_ctx_ as usual, which every other path, such as QUIC and
+  // session ID contexts, keeps using. Null unless the certificate is eligible: see
+  // ServerContextImpl::credentialEligible(). The credential carries a pointer to this TlsContext as
+  // ex_data, which is only read during handshakes, while the socket keeps the owning context alive.
+  bssl::UniquePtr<SSL_CREDENTIAL> credential_;
+
+  // Builds credential_ from the certificate chain and private key installed on ssl_ctx_.
+  // Builds `credential_`. `signature_algorithms` limits the algorithms the credential signs with,
+  // and is empty for BoringSSL's defaults.
+  absl::Status buildSslCredential(const std::vector<uint16_t>& signature_algorithms);
+#endif
 
 #ifdef ENVOY_ENABLE_QUIC
   quiche::QuicheReferenceCountedPointer<quic::ProofSource::Chain> quic_cert_;
@@ -134,6 +154,21 @@ public:
   static int sslExtendedSocketInfoIndex();
 
   static int sslSocketIndex();
+
+#ifdef ENVOY_SSL_CREDENTIAL_SUPPORTED
+  // The SSL_CREDENTIAL ex_data index of the TlsContext that owns the credential.
+  static int sslCredentialTlsContextIndex();
+  // The SSL ex_data index of the leaf certificate of the credential that BoringSSL selected for the
+  // connection, recorded when the handshake is done and owned by the SSL. Unset on connections
+  // without credentials.
+  static int sslSelectedLeafIndex();
+#endif
+
+  // Returns the leaf certificate of the credential that BoringSSL selected for `ssl`, which `ssl`
+  // owns, or nullptr if the connection did not select among credentials or the handshake is not
+  // done. Unlike the TlsContext of the credential, it stays valid for the lifetime of `ssl`, which
+  // connection info, as used by access logs, may extend past that of the context.
+  static X509* selectedCredentialLeaf(const SSL* ssl);
   // Ssl::Context
   std::optional<uint32_t> daysUntilFirstCertExpires() const override;
   std::vector<Envoy::Ssl::CertificateDetailsPtr> getCaCertInformation() const override;

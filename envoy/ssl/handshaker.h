@@ -1,5 +1,7 @@
 #pragma once
 
+#include <vector>
+
 #include "envoy/api/api.h"
 #include "envoy/config/typed_config.h"
 #include "envoy/network/connection.h"
@@ -207,6 +209,11 @@ struct SelectionResult {
   bool staple{false};
   // Optional handle to attach to the individual TLS socket connection.
   SelectionHandleConstSharedPtr handle{nullptr};
+  // When non-empty, the certificates to offer BoringSSL as SSL_CREDENTIALs, in order of preference.
+  // BoringSSL serves the first one that the client supports. `selected_ctx` is one of them, and its
+  // SSL_CTX and TLS parameters are applied to the connection, so all of them must share the same
+  // TLS parameters. `staple` must be false. Each must have a credential (TlsContext::credential_).
+  std::vector<const Ssl::TlsContext*> credential_candidates{};
 };
 
 /**

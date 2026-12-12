@@ -3,6 +3,7 @@
 #include <fmt/format.h>
 #include <fmt/ranges.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <vector>
 
@@ -16,11 +17,14 @@
 #include "source/common/protobuf/utility.h"
 #include "source/common/ssl/ssl.h"
 
+#include "absl/container/flat_hash_map.h"
 #include "absl/strings/ascii.h"
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
+#include "absl/strings/str_split.h"
 #include "openssl/err.h"
+#include "openssl/mem.h"
 #include "openssl/evp.h"
 #include "openssl/pem.h"
 #include "openssl/tls1.h"
@@ -748,6 +752,98 @@ absl::StatusOr<ssl_compliance_policy_t> Utility::compliancePolicyToSslPolicy(
       absl::StrCat("Unknown compliance policy: ", static_cast<int>(policy)));
 }
 
+namespace {
+
+struct SignatureAlgorithmPair {
+  absl::string_view key_type;
+  absl::string_view hash;
+  uint16_t code;
+};
+
+constexpr SignatureAlgorithmPair kSignatureAlgorithmPairs[] = {
+    {"RSA", "SHA1", SSL_SIGN_RSA_PKCS1_SHA1},
+    {"RSA", "SHA256", SSL_SIGN_RSA_PKCS1_SHA256},
+    {"RSA", "SHA384", SSL_SIGN_RSA_PKCS1_SHA384},
+    {"RSA", "SHA512", SSL_SIGN_RSA_PKCS1_SHA512},
+    {"RSA-PSS", "SHA256", SSL_SIGN_RSA_PSS_RSAE_SHA256},
+    {"RSA-PSS", "SHA384", SSL_SIGN_RSA_PSS_RSAE_SHA384},
+    {"RSA-PSS", "SHA512", SSL_SIGN_RSA_PSS_RSAE_SHA512},
+    {"PSS", "SHA256", SSL_SIGN_RSA_PSS_RSAE_SHA256},
+    {"PSS", "SHA384", SSL_SIGN_RSA_PSS_RSAE_SHA384},
+    {"PSS", "SHA512", SSL_SIGN_RSA_PSS_RSAE_SHA512},
+    {"ECDSA", "SHA1", SSL_SIGN_ECDSA_SHA1},
+    {"ECDSA", "SHA256", SSL_SIGN_ECDSA_SECP256R1_SHA256},
+    {"ECDSA", "SHA384", SSL_SIGN_ECDSA_SECP384R1_SHA384},
+    {"ECDSA", "SHA512", SSL_SIGN_ECDSA_SECP521R1_SHA512},
+};
+
+// The TLS 1.3 style names that BoringSSL accepts, built from the names it reports for each code so
+// that Envoy does not keep a second table of them.
+const absl::flat_hash_map<std::string, uint16_t>& signatureAlgorithmsByName() {
+  static const absl::flat_hash_map<std::string, uint16_t> names = [] {
+    absl::flat_hash_map<std::string, uint16_t> result;
+    for (uint32_t code = 0; code <= UINT16_MAX; ++code) {
+      if (const char* name = SSL_get_signature_algorithm_name(static_cast<uint16_t>(code), 1);
+          name != nullptr) {
+        result.emplace(name, static_cast<uint16_t>(code));
+      }
+    }
+    return result;
+  }();
+  return names;
+}
+
+} // namespace
+
+absl::StatusOr<std::vector<uint16_t>> Utility::parseSignatureAlgorithms(absl::string_view algs) {
+  std::vector<uint16_t> result;
+  for (absl::string_view element : absl::StrSplit(algs, ':')) {
+    if (element.empty()) {
+      return absl::InvalidArgumentError("Empty element in signature algorithms");
+    }
+    const std::vector<absl::string_view> parts = absl::StrSplit(element, '+');
+    if (parts.size() == 1) {
+      const auto it = signatureAlgorithmsByName().find(parts[0]);
+      if (it == signatureAlgorithmsByName().end()) {
+        return absl::InvalidArgumentError(
+            absl::StrCat("Unknown signature algorithm: ", parts[0]));
+      }
+      result.push_back(it->second);
+      continue;
+    }
+    if (parts.size() != 2) {
+      return absl::InvalidArgumentError(absl::StrCat("Invalid signature algorithm: ", element));
+    }
+    const auto* pair = std::find_if(std::begin(kSignatureAlgorithmPairs),
+                                    std::end(kSignatureAlgorithmPairs),
+                                    [&](const SignatureAlgorithmPair& candidate) {
+                                      return candidate.key_type == parts[0] &&
+                                             candidate.hash == parts[1];
+                                    });
+    if (pair == std::end(kSignatureAlgorithmPairs)) {
+      return absl::InvalidArgumentError(absl::StrCat("Unknown signature algorithm: ", element));
+    }
+    result.push_back(pair->code);
+  }
+  return result;
+}
+
+std::vector<uint16_t> Utility::compliancePolicySignatureAlgorithms(ssl_compliance_policy_t policy) {
+  switch (policy) {
+  case ssl_compliance_policy_fips_202205:
+    return {SSL_SIGN_RSA_PKCS1_SHA256,       SSL_SIGN_RSA_PKCS1_SHA384,
+            SSL_SIGN_RSA_PKCS1_SHA512,       SSL_SIGN_ECDSA_SECP256R1_SHA256,
+            SSL_SIGN_ECDSA_SECP384R1_SHA384, SSL_SIGN_RSA_PSS_RSAE_SHA256,
+            SSL_SIGN_RSA_PSS_RSAE_SHA384,    SSL_SIGN_RSA_PSS_RSAE_SHA512};
+  case ssl_compliance_policy_cnsa1_202603:
+  case ssl_compliance_policy_cnsa2_202603:
+    return {SSL_SIGN_ECDSA_SECP384R1_SHA384, SSL_SIGN_RSA_PSS_RSAE_SHA384,
+            SSL_SIGN_RSA_PKCS1_SHA384};
+  default:
+    return {};
+  }
+}
+
 unsigned Utility::tlsVersionFromProto(
     envoy::extensions::transport_sockets::tls::v3::TlsParameters::TlsProtocol version,
     unsigned default_version) {
@@ -961,6 +1057,23 @@ absl::StatusOr<std::unique_ptr<CertChain>> parseCertChain(absl::string_view cert
   bssl::UniquePtr<BIO> bio(BIO_new_mem_buf(const_cast<char*>(cert_pem.data()), cert_pem.size()));
   RELEASE_ASSERT(bio != nullptr, "");
   auto cert_chain = std::make_unique<CertChain>();
+  // A leading CERTIFICATE PROPERTIES block carries the CertificatePropertyList that a CA returns
+  // with the chain (draft-ietf-tls-trust-anchor-ids). Without it the block would just be skipped.
+  constexpr absl::string_view properties_begin = "-----BEGIN CERTIFICATE PROPERTIES-----";
+  if (absl::StartsWith(absl::StripLeadingAsciiWhitespace(cert_pem), properties_begin)) {
+    char* name = nullptr;
+    char* header = nullptr;
+    unsigned char* data = nullptr;
+    long len = 0;
+    if (!PEM_read_bio(bio.get(), &name, &header, &data, &len)) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("Failed to load certificate properties from ", cert_path));
+    }
+    OPENSSL_free(name);
+    OPENSSL_free(header);
+    cert_chain->properties.assign(data, data + len);
+    OPENSSL_free(data);
+  }
   cert_chain->leaf.reset(PEM_read_bio_X509_AUX(bio.get(), nullptr, nullptr, nullptr));
   if (cert_chain->leaf == nullptr) {
     return absl::InvalidArgumentError(

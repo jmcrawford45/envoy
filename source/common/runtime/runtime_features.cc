@@ -470,6 +470,13 @@ FALSE_RUNTIME_GUARD(envoy_reloadable_features_odcds_missing_cluster_cache);
 // the ClientHello to certificate selection. See https://github.com/envoyproxy/envoy/issues/49895.
 FALSE_RUNTIME_GUARD(envoy_reloadable_features_tls_certificate_key_preference);
 
+// When enabled, if several certificates of a server context could serve a connection and share
+// the same TLS parameters, they are offered to BoringSSL as SSL_CREDENTIALs in Envoy's order of
+// preference, and BoringSSL selects the first one that the client supports. Certificates with
+// per-certificate tls_params, OCSP responses, or a context with signature_algorithms or a compliance
+// policy keep Envoy's own selection. See https://github.com/envoyproxy/envoy/issues/32793.
+FALSE_RUNTIME_GUARD(envoy_reloadable_features_tls_use_ssl_credential);
+
 // Block of non-boolean flags. Use of int flags is deprecated. Do not add more.
 ABSL_FLAG(uint64_t, re2_max_program_size_error_level, 100, ""); // NOLINT
 ABSL_FLAG(uint64_t, re2_max_program_size_warn_level,            // NOLINT

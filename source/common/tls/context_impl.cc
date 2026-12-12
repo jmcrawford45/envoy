@@ -39,6 +39,7 @@
 #include "openssl/evp.h"
 #include "openssl/hmac.h"
 #include "openssl/pkcs12.h"
+#include "openssl/pool.h"
 #include "openssl/rand.h"
 
 namespace Envoy {
@@ -405,8 +406,34 @@ void ContextImpl::keylogCallback(const SSL* ssl, const char* line) {
 }
 
 void ContextImpl::infoCallback(const SSL* ssl, int type, int) {
+  if (type != SSL_CB_HANDSHAKE_DONE) {
+    return;
+  }
+#ifdef ENVOY_SSL_CREDENTIAL_SUPPORTED
+  // The selected credential is only observable while the handshake is in progress, and this is
+  // the last point at which it is. BoringSSL selects it before deciding on resumption, so this
+  // also applies to resumed handshakes. Connections without credentials select BoringSSL's internal
+  // credential, which has no ex_data.
+  if (const SSL_CREDENTIAL* credential = SSL_get0_selected_credential(ssl); credential != nullptr) {
+    const auto* selected = static_cast<const Ssl::TlsContext*>(
+        SSL_CREDENTIAL_get_ex_data(credential, ContextImpl::sslCredentialTlsContextIndex()));
+    // Renegotiation is disabled for servers, so a handshake is done at most once per connection,
+    // but free any earlier leaf rather than leak it.
+    if (selected != nullptr) {
+      SSL* mutable_ssl = const_cast<SSL*>(ssl);
+      X509_free(static_cast<X509*>(SSL_get_ex_data(mutable_ssl, sslSelectedLeafIndex())));
+      SSL_set_ex_data(mutable_ssl, sslSelectedLeafIndex(),
+                      bssl::UpRef(selected->cert_chain_.get()).release());
+      // Selections among credentials are counted here rather than when the candidates are chosen,
+      // since only now is it known which certificate was served.
+      if (selected->selected_counter_ != nullptr) {
+        selected->selected_counter_->inc();
+      }
+    }
+  }
+#endif
   // A resumed TLS 1.2 handshake still reports the signature algorithm it would have used.
-  if (type != SSL_CB_HANDSHAKE_DONE || SSL_session_reused(ssl)) {
+  if (SSL_session_reused(ssl)) {
     return;
   }
   auto* extended_socket_info = reinterpret_cast<Envoy::Ssl::SslExtendedSocketInfo*>(
@@ -433,6 +460,37 @@ int ContextImpl::sslSocketIndex() {
     RELEASE_ASSERT(ssl_socket_index >= 0, "");
     return ssl_socket_index;
   }());
+}
+
+#ifdef ENVOY_SSL_CREDENTIAL_SUPPORTED
+int ContextImpl::sslCredentialTlsContextIndex() {
+  CONSTRUCT_ON_FIRST_USE(int, []() -> int {
+    int index = SSL_CREDENTIAL_get_ex_new_index(0, nullptr, nullptr, nullptr, nullptr);
+    RELEASE_ASSERT(index >= 0, "");
+    return index;
+  }());
+}
+
+int ContextImpl::sslSelectedLeafIndex() {
+  CONSTRUCT_ON_FIRST_USE(int, []() -> int {
+    int index = SSL_get_ex_new_index(
+        0, nullptr, nullptr, nullptr,
+        [](void*, void* ptr, CRYPTO_EX_DATA*, int, long, void*) {
+          X509_free(static_cast<X509*>(ptr));
+        });
+    RELEASE_ASSERT(index >= 0, "");
+    return index;
+  }());
+}
+#endif
+
+X509* ContextImpl::selectedCredentialLeaf(const SSL* ssl) {
+#ifdef ENVOY_SSL_CREDENTIAL_SUPPORTED
+  return static_cast<X509*>(SSL_get_ex_data(ssl, ContextImpl::sslSelectedLeafIndex()));
+#else
+  UNREFERENCED_PARAMETER(ssl);
+  return nullptr;
+#endif
 }
 
 std::vector<uint8_t> ContextImpl::parseAlpnProtocols(const std::string& alpn_protocols,
@@ -847,6 +905,97 @@ absl::Status TlsContext::loadPkcs12(const std::string& data, const std::string& 
 
   return Extensions::TransportSockets::Tls::checkPrivateKey(pkey, data_path, fips_mode);
 }
+
+#ifdef ENVOY_SSL_CREDENTIAL_SUPPORTED
+namespace {
+
+absl::StatusOr<bssl::UniquePtr<CRYPTO_BUFFER>> toCryptoBuffer(X509* cert) {
+  uint8_t* der = nullptr;
+  const int der_len = i2d_X509(cert, &der);
+  if (der_len <= 0) {
+    return absl::InvalidArgumentError("Failed to encode certificate for SSL_CREDENTIAL");
+  }
+  bssl::UniquePtr<uint8_t> der_owner(der);
+  bssl::UniquePtr<CRYPTO_BUFFER> buffer(CRYPTO_BUFFER_new(der, der_len, nullptr));
+  RELEASE_ASSERT(buffer != nullptr, "");
+  return buffer;
+}
+
+} // namespace
+
+absl::Status TlsContext::buildSslCredential(const std::vector<uint16_t>& signature_algorithms) {
+  EVP_PKEY* private_key = SSL_CTX_get0_privatekey(ssl_ctx_.get());
+  if (cert_chain_ == nullptr || (private_key == nullptr && private_key_method_provider_ == nullptr)) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("SSL_CREDENTIAL requires a certificate and private key: ",
+                     cert_chain_file_path_));
+  }
+
+  // Leaf first, then the intermediates in the order they were installed.
+  std::vector<bssl::UniquePtr<CRYPTO_BUFFER>> buffers;
+  auto leaf_or_error = toCryptoBuffer(cert_chain_.get());
+  RETURN_IF_NOT_OK_REF(leaf_or_error.status());
+  buffers.push_back(std::move(*leaf_or_error));
+  STACK_OF(X509)* intermediates = nullptr;
+  RELEASE_ASSERT(SSL_CTX_get0_chain_certs(ssl_ctx_.get(), &intermediates) == 1, "");
+  for (size_t i = 0; intermediates != nullptr && i < sk_X509_num(intermediates); ++i) {
+    auto buffer_or_error = toCryptoBuffer(sk_X509_value(intermediates, i));
+    RETURN_IF_NOT_OK_REF(buffer_or_error.status());
+    buffers.push_back(std::move(*buffer_or_error));
+  }
+  std::vector<CRYPTO_BUFFER*> chain;
+  chain.reserve(buffers.size());
+  for (const bssl::UniquePtr<CRYPTO_BUFFER>& buffer : buffers) {
+    chain.push_back(buffer.get());
+  }
+
+  bssl::UniquePtr<SSL_CREDENTIAL> credential(SSL_CREDENTIAL_new_x509());
+  RELEASE_ASSERT(credential != nullptr, "");
+  bool ok = SSL_CREDENTIAL_set1_cert_chain(credential.get(), chain.data(), chain.size()) == 1;
+  if (ok && private_key_method_provider_ != nullptr) {
+    // The provider keeps its method alive for the lifetime of the context, as it does for the
+    // method that is set on the SSL_CTX.
+    Ssl::BoringSslPrivateKeyMethodSharedPtr key_method =
+        private_key_method_provider_->getBoringSslPrivateKeyMethod();
+    ok = key_method != nullptr &&
+         SSL_CREDENTIAL_set_private_key_method(credential.get(), key_method.get()) == 1;
+  } else if (ok) {
+    ok = SSL_CREDENTIAL_set1_private_key(credential.get(), private_key) == 1;
+  }
+  if (ok && !signature_algorithms.empty()) {
+    ok = SSL_CREDENTIAL_set1_signing_algorithm_prefs(credential.get(), signature_algorithms.data(),
+                                                     signature_algorithms.size()) == 1;
+  }
+  // A CertificatePropertyList of 0x0000 is the empty list that a CA sends for a chain with no
+  // properties. A chain with properties is a trust anchor negotiation path and is only served to a
+  // peer that requests its issuer; a chain without them is a fallback path (see
+  // draft-ietf-tls-trust-anchor-ids, "Ordering Candidates").
+  constexpr size_t empty_property_list_size = 2;
+  if (ok && shared_cert_chain_ != nullptr &&
+      shared_cert_chain_->properties.size() > empty_property_list_size) {
+    const std::vector<uint8_t>& properties = shared_cert_chain_->properties;
+    bssl::UniquePtr<CRYPTO_BUFFER> properties_buffer(
+        CRYPTO_BUFFER_new(properties.data(), properties.size(), nullptr));
+    RELEASE_ASSERT(properties_buffer != nullptr, "");
+    ok = SSL_CREDENTIAL_set1_certificate_properties(credential.get(), properties_buffer.get()) == 1;
+    if (ok) {
+      SSL_CREDENTIAL_set_must_match_issuer(credential.get(), 1);
+    }
+  }
+  if (!ok) {
+    return absl::InvalidArgumentError(fmt::format(
+        "Failed to build SSL_CREDENTIAL for {}: {}", cert_chain_file_path_,
+        Extensions::TransportSockets::Tls::Utility::getLastCryptoError().value_or("unknown")));
+  }
+  RELEASE_ASSERT(SSL_CREDENTIAL_set_ex_data(
+                     credential.get(),
+                     Extensions::TransportSockets::Tls::ContextImpl::sslCredentialTlsContextIndex(),
+                     this) == 1,
+                 "");
+  credential_ = std::move(credential);
+  return absl::OkStatus();
+}
+#endif
 
 } // namespace Ssl
 } // namespace Envoy

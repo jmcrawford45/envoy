@@ -5,6 +5,7 @@
 #include "source/common/common/hex.h"
 #include "source/common/http/utility.h"
 #include "source/common/tls/cert_validator/san_matcher.h"
+#include "source/common/tls/context_impl.h"
 
 #include "absl/strings/str_replace.h"
 #include "openssl/safestack.h"
@@ -17,6 +18,16 @@ namespace TransportSockets {
 namespace Tls {
 
 namespace {
+// Returns the local certificate of the connection, which is not owned. With SSL_CREDENTIALs it is
+// not on the SSL's certificate configuration, so it is the one recorded for the credential that
+// BoringSSL selected.
+X509* localCertificate(SSL* ssl) {
+  if (X509* cert = SSL_get_certificate(ssl); cert != nullptr) {
+    return cert;
+  }
+  return ContextImpl::selectedCredentialLeaf(ssl);
+}
+
 // There must be an version of this function for each type possible in variant `CachedValue`.
 bool shouldRecalculateCachedEntry(const std::string& str) { return str.empty(); }
 bool shouldRecalculateCachedEntry(const std::vector<std::string>& vec) { return vec.empty(); }
@@ -93,7 +104,7 @@ absl::Span<const std::string> ConnectionInfoImplBase::uriSanLocalCertificate() c
   return getCachedValueOrCreate<std::vector<std::string>>(
       CachedValueTag::UriSanLocalCertificate, [](SSL* ssl) {
         // The cert object is not owned.
-        X509* cert = SSL_get_certificate(ssl);
+        X509* cert = localCertificate(ssl);
         if (!cert) {
           return std::vector<std::string>{};
         }
@@ -104,7 +115,7 @@ absl::Span<const std::string> ConnectionInfoImplBase::uriSanLocalCertificate() c
 absl::Span<const std::string> ConnectionInfoImplBase::dnsSansLocalCertificate() const {
   return getCachedValueOrCreate<std::vector<std::string>>(
       CachedValueTag::DnsSansLocalCertificate, [](SSL* ssl) {
-        X509* cert = SSL_get_certificate(ssl);
+        X509* cert = localCertificate(ssl);
         if (!cert) {
           return std::vector<std::string>{};
         }
@@ -115,7 +126,7 @@ absl::Span<const std::string> ConnectionInfoImplBase::dnsSansLocalCertificate() 
 absl::Span<const std::string> ConnectionInfoImplBase::ipSansLocalCertificate() const {
   return getCachedValueOrCreate<std::vector<std::string>>(
       CachedValueTag::IpSansLocalCertificate, [](SSL* ssl) {
-        X509* cert = SSL_get_certificate(ssl);
+        X509* cert = localCertificate(ssl);
         if (!cert) {
           return std::vector<std::string>{};
         }
@@ -126,7 +137,7 @@ absl::Span<const std::string> ConnectionInfoImplBase::ipSansLocalCertificate() c
 absl::Span<const std::string> ConnectionInfoImplBase::emailSansLocalCertificate() const {
   return getCachedValueOrCreate<std::vector<std::string>>(
       CachedValueTag::EmailSansLocalCertificate, [](SSL* ssl) {
-        X509* cert = SSL_get_certificate(ssl);
+        X509* cert = localCertificate(ssl);
         if (!cert) {
           return std::vector<std::string>{};
         }
@@ -137,7 +148,7 @@ absl::Span<const std::string> ConnectionInfoImplBase::emailSansLocalCertificate(
 absl::Span<const std::string> ConnectionInfoImplBase::othernameSansLocalCertificate() const {
   return getCachedValueOrCreate<std::vector<std::string>>(
       CachedValueTag::OthernameSansLocalCertificate, [](SSL* ssl) {
-        X509* cert = SSL_get_certificate(ssl);
+        X509* cert = localCertificate(ssl);
         if (!cert) {
           return std::vector<std::string>{};
         }
@@ -346,7 +357,7 @@ absl::Span<const std::string> ConnectionInfoImplBase::oidsPeerCertificate() cons
 absl::Span<const std::string> ConnectionInfoImplBase::oidsLocalCertificate() const {
   return getCachedValueOrCreate<std::vector<std::string>>(
       CachedValueTag::OidsLocalCertificate, [](SSL* ssl) {
-        X509* cert = SSL_get_certificate(ssl);
+        X509* cert = localCertificate(ssl);
         if (!cert) {
           return std::vector<std::string>{};
         }
@@ -498,7 +509,7 @@ Ssl::ParsedX509NameOptConstRef ConnectionInfoImplBase::parsedSubjectPeerCertific
 
 const std::string& ConnectionInfoImplBase::subjectLocalCertificate() const {
   return getCachedValueOrCreate<std::string>(CachedValueTag::SubjectLocalCertificate, [](SSL* ssl) {
-    X509* cert = SSL_get_certificate(ssl);
+    X509* cert = localCertificate(ssl);
     if (!cert) {
       return std::string{};
     }

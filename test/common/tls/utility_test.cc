@@ -980,6 +980,69 @@ TEST(CaCertCacheTest, CaCertListKeepsCacheAlive) {
   EXPECT_TRUE(weak_cache.expired());
 }
 
+TEST(UtilityTest, ParseSignatureAlgorithms) {
+  // The syntaxes that SSL_CTX_set1_sigalgs_list accepts parse to the same codes it would use.
+  absl::StatusOr<std::vector<uint16_t>> result = Utility::parseSignatureAlgorithms(
+      "ECDSA+SHA256:RSA-PSS+SHA384:PSS+SHA512:RSA+SHA256:rsa_pss_rsae_sha256:ecdsa_secp384r1_sha384");
+  ASSERT_OK(result);
+  EXPECT_THAT(*result, testing::ElementsAre(SSL_SIGN_ECDSA_SECP256R1_SHA256,
+                                            SSL_SIGN_RSA_PSS_RSAE_SHA384,
+                                            SSL_SIGN_RSA_PSS_RSAE_SHA512, SSL_SIGN_RSA_PKCS1_SHA256,
+                                            SSL_SIGN_RSA_PSS_RSAE_SHA256,
+                                            SSL_SIGN_ECDSA_SECP384R1_SHA384));
+
+  // Anything that BoringSSL accepts, the parser accepts, and the other way around.
+  bssl::UniquePtr<SSL_CTX> ctx(SSL_CTX_new(TLS_method()));
+  for (const char* input :
+       {"ECDSA+SHA1", "RSA+SHA512", "ed25519", "mldsa65", "ecdsa_secp521r1_sha512", "", ":", "RSA",
+        "RSA+", "FOO+SHA256", "RSA+SHA999", "ECDSA+SHA256:", "rsa_pss_rsae_sha256:bogus",
+        "RSA+SHA256+SHA384", "rsa_pss_rsae_sha256:RSA+SHA256"}) {
+    EXPECT_EQ(SSL_CTX_set1_sigalgs_list(ctx.get(), input) == 1,
+              Utility::parseSignatureAlgorithms(input).ok())
+        << input;
+    ERR_clear_error();
+  }
+}
+
+TEST(UtilityTest, CompliancePolicySignatureAlgorithms) {
+  EXPECT_THAT(Utility::compliancePolicySignatureAlgorithms(ssl_compliance_policy_cnsa1_202603),
+              testing::UnorderedElementsAre(SSL_SIGN_ECDSA_SECP384R1_SHA384,
+                                            SSL_SIGN_RSA_PSS_RSAE_SHA384,
+                                            SSL_SIGN_RSA_PKCS1_SHA384));
+  EXPECT_EQ(Utility::compliancePolicySignatureAlgorithms(ssl_compliance_policy_cnsa2_202603),
+            Utility::compliancePolicySignatureAlgorithms(ssl_compliance_policy_cnsa1_202603));
+  EXPECT_THAT(Utility::compliancePolicySignatureAlgorithms(ssl_compliance_policy_fips_202205),
+              testing::UnorderedElementsAre(
+                  SSL_SIGN_RSA_PKCS1_SHA256, SSL_SIGN_RSA_PKCS1_SHA384, SSL_SIGN_RSA_PKCS1_SHA512,
+                  SSL_SIGN_ECDSA_SECP256R1_SHA256, SSL_SIGN_ECDSA_SECP384R1_SHA384,
+                  SSL_SIGN_RSA_PSS_RSAE_SHA256, SSL_SIGN_RSA_PSS_RSAE_SHA384,
+                  SSL_SIGN_RSA_PSS_RSAE_SHA512));
+  EXPECT_TRUE(Utility::compliancePolicySignatureAlgorithms(ssl_compliance_policy_none).empty());
+}
+
+TEST(UtilityTest, ParseCertChainProperties) {
+  const std::string cert = TestEnvironment::readFileToStringForTest(
+      TestEnvironment::substitute("{{ test_rundir }}/test/common/tls/test_data/san_dns_cert.pem"));
+  constexpr absl::string_view block =
+      "-----BEGIN CERTIFICATE PROPERTIES-----\nAAYAAAACAQI=\n-----END CERTIFICATE PROPERTIES-----\n";
+
+  // The leading block is the CertificatePropertyList, and the chain after it loads as usual.
+  auto with_properties = parseCertChain(absl::StrCat(block, cert), "chain.pem");
+  ASSERT_OK(with_properties);
+  EXPECT_THAT((*with_properties)->properties,
+              testing::ElementsAre(0x00, 0x06, 0x00, 0x00, 0x00, 0x02, 0x01, 0x02));
+  EXPECT_NE((*with_properties)->leaf, nullptr);
+
+  auto without_properties = parseCertChain(cert, "chain.pem");
+  ASSERT_OK(without_properties);
+  EXPECT_TRUE((*without_properties)->properties.empty());
+
+  // A block that does not decode is an error.
+  EXPECT_FALSE(parseCertChain(absl::StrCat("-----BEGIN CERTIFICATE PROPERTIES-----\n!!!\n", cert),
+                              "chain.pem")
+                   .ok());
+}
+
 } // namespace
 } // namespace Tls
 } // namespace TransportSockets

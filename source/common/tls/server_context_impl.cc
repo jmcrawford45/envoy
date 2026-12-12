@@ -322,7 +322,64 @@ ServerContextImpl::ServerContextImpl(
       }
     }
   }
+
+#ifdef ENVOY_SSL_CREDENTIAL_SUPPORTED
+  // Build the credentials last, once every input to credentialEligible() is known. The guard is
+  // also read for each handshake by the selector, so turning it off applies to existing contexts,
+  // while turning it on applies to contexts created afterwards.
+  if (Runtime::runtimeFeatureEnabled("envoy.reloadable_features.tls_use_ssl_credential") &&
+      contextCredentialEligible(config)) {
+    const absl::StatusOr<std::vector<uint16_t>> signature_algorithms =
+        credentialSignatureAlgorithms(config);
+    if (signature_algorithms.ok()) {
+      for (size_t i = 0; i < tls_certificates.size(); ++i) {
+        Ssl::TlsContext& ctx = tls_contexts_[i];
+        if (credentialEligible(ctx)) {
+          SET_AND_RETURN_IF_NOT_OK(ctx.buildSslCredential(*signature_algorithms), creation_status);
+        }
+      }
+    } else {
+      ENVOY_LOG(warn, "Not using SSL_CREDENTIAL, as the signature algorithms are not supported: {}",
+                signature_algorithms.status().message());
+    }
+  }
+#endif
 }
+
+#ifdef ENVOY_SSL_CREDENTIAL_SUPPORTED
+bool ServerContextImpl::contextCredentialEligible(const Ssl::ServerContextConfig& config) const {
+  // A custom SSL_CTX callback may configure anything that does not carry over to a credential,
+  // and a handshaker that provides certificates or signature algorithms manages them itself.
+  // Such contexts keep Envoy's own selection.
+  return !capabilities_.provides_certificates && !capabilities_.provides_sigalgs &&
+         config.sslctxCb() == nullptr;
+}
+
+absl::StatusOr<std::vector<uint16_t>>
+ServerContextImpl::credentialSignatureAlgorithms(const Ssl::ServerContextConfig& config) {
+  // BoringSSL applies a compliance policy's signature algorithms, and the configured ones, to the
+  // SSL_CTX's own credential only, so they are set on each credential. The policy is applied after
+  // the configured algorithms, so it takes precedence.
+  if (const auto policy = config.compliancePolicy(); policy.has_value()) {
+    const absl::StatusOr<ssl_compliance_policy_t> ssl_policy =
+        Utility::compliancePolicyToSslPolicy(*policy);
+    RETURN_IF_NOT_OK_REF(ssl_policy.status());
+    return Utility::compliancePolicySignatureAlgorithms(*ssl_policy);
+  }
+  if (config.signatureAlgorithms().empty()) {
+    return std::vector<uint16_t>{};
+  }
+  return Utility::parseSignatureAlgorithms(config.signatureAlgorithms());
+}
+
+bool ServerContextImpl::credentialEligible(const Ssl::TlsContext& ctx) {
+  // Certificates with their own TLS parameters cannot share a connection with others, since the
+  // parameters must be applied before BoringSSL selects the credential. OCSP stapling is left to
+  // Envoy's own selection in this first step, since a staple's validity changes over time.
+  return ctx.cert_chain_ != nullptr && !ctx.tls_params_.has_value() &&
+         ctx.ocsp_response_ == nullptr && !ctx.is_must_staple_;
+}
+#endif
 
 namespace {
 
@@ -732,8 +789,14 @@ ServerContextImpl::selectTlsContext(const SSL_CLIENT_HELLO* ssl_client_hello) {
   extended_socket_info->setCertSelectionHandle(std::move(result.handle));
   switch (result.status) {
   case Ssl::SelectionResult::SelectionStatus::Success:
-    extended_socket_info->onCertificateSelectionCompleted(*result.selected_ctx, result.staple,
-                                                          false);
+    if (!result.credential_candidates.empty()) {
+      ASSERT(!result.staple);
+      extended_socket_info->onCertificateCandidatesSelected(
+          *result.selected_ctx, result.credential_candidates, false);
+    } else {
+      extended_socket_info->onCertificateSelectionCompleted(*result.selected_ctx, result.staple,
+                                                            false);
+    }
     return ssl_select_cert_success;
   case Ssl::SelectionResult::SelectionStatus::Pending:
     return ssl_select_cert_retry;

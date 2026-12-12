@@ -58,11 +58,21 @@ private:
   };
 
   // Like findTlsContext(), for a client that supports the keys of the types in `client_key_types`
-  // other than ECDSA, which are only used with `key_preference`.
+  // other than ECDSA, which are only used with `key_preference`. If `selected_from` is non-null, it
+  // is set to the certificates, in order of preference, that the selected one was chosen from
+  // because the client supports it, or else to nullptr, as when it is a fallback.
   std::pair<const Ssl::TlsContext&, Ssl::OcspStapleAction>
   findTlsContextImpl(absl::string_view sni, const Ssl::CurveNIDVector& client_ecdsa_capabilities,
                      const Ssl::PkeyTypeVector& client_key_types, bool client_ocsp_capable,
-                     bool key_preference, bool* cert_matched_sni);
+                     bool key_preference, bool* cert_matched_sni,
+                     const std::vector<TlsContextRef>** selected_from = nullptr);
+
+  // Returns the certificates of `selected_from` to offer BoringSSL as SSL_CREDENTIALs, in order of
+  // preference, or an empty vector if `selected_ctx` should be served alone. See
+  // SelectionResult::credential_candidates.
+  static std::vector<const Ssl::TlsContext*>
+  credentialCandidates(const Ssl::TlsContext& selected_ctx,
+                       const std::vector<TlsContextRef>* selected_from);
 
   // Returns the place of the certificate's key in the order of preference, as a class of keys and
   // then a size, higher being preferred. With `key_preference`, ECDSA with P-384 or P-521 is

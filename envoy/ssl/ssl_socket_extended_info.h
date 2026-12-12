@@ -119,6 +119,21 @@ public:
                                                bool staple, bool async) PURE;
 
   /**
+   * Called instead of onCertificateSelectionCompleted() when the selection offers BoringSSL several
+   * certificates, of which it serves the first that the client supports.
+   * @param selected_ctx the certificate whose SSL_CTX and TLS parameters apply to the connection.
+   * @param candidates the certificates to offer, in order of preference. See
+   * SelectionResult::credential_candidates.
+   * @param async true if the selection is completed asynchronously.
+   * The default implementation serves `selected_ctx` alone.
+   */
+  virtual void onCertificateCandidatesSelected(const Ssl::TlsContext& selected_ctx,
+                                               const std::vector<const Ssl::TlsContext*>&,
+                                               bool async) {
+    onCertificateSelectionCompleted(selected_ctx, false, async);
+  }
+
+  /**
    * @return CertificateSelectionStatus the cert selection status.
    */
   virtual CertificateSelectionStatus certificateSelectionResult() const PURE;

@@ -100,6 +100,18 @@ protected:
 private:
   using SessionContextID = std::array<uint8_t, SSL_MAX_SSL_SESSION_ID_LENGTH>;
 
+#ifdef ENVOY_SSL_CREDENTIAL_SUPPORTED
+  // Returns whether the certificates of this context may be given credentials, which BoringSSL
+  // then selects among for a connection. See SelectionResult::credential_candidates.
+  bool contextCredentialEligible(const Ssl::ServerContextConfig& config) const;
+  // The signature algorithms to set on each credential, or empty for the defaults.
+  static absl::StatusOr<std::vector<uint16_t>>
+  credentialSignatureAlgorithms(const Ssl::ServerContextConfig& config);
+  // Returns whether `ctx` may be given a credential, in a context for which
+  // contextCredentialEligible() is true.
+  static bool credentialEligible(const Ssl::TlsContext& ctx);
+#endif
+
   int alpnSelectCallback(const unsigned char** out, unsigned char* outlen, const unsigned char* in,
                          unsigned int inlen);
 

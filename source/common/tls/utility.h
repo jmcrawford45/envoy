@@ -270,6 +270,21 @@ absl::StatusOr<ssl_compliance_policy_t> compliancePolicyToSslPolicy(
     envoy::extensions::transport_sockets::tls::v3::TlsParameters::CompliancePolicy policy);
 
 /**
+ * Parses a ``signature_algorithms`` string into BoringSSL signature algorithm codes, for APIs that
+ * take codes (``SSL_CREDENTIAL_set1_signing_algorithm_prefs``) and not the string. Accepts the
+ * syntax of ``SSL_CTX_set1_sigalgs_list``: ``:``-separated elements that are either a TLS 1.3 name
+ * such as ``rsa_pss_rsae_sha256`` or ``<RSA|RSA-PSS|PSS|ECDSA>+<SHA1|SHA256|SHA384|SHA512>``.
+ */
+absl::StatusOr<std::vector<uint16_t>> parseSignatureAlgorithms(absl::string_view signature_algs);
+
+/**
+ * Returns the handshake signature algorithms that BoringSSL permits under a compliance policy, which
+ * it applies to an ``SSL_CTX`` but not to the credentials added to it. Empty for a policy that does
+ * not restrict them.
+ */
+std::vector<uint16_t> compliancePolicySignatureAlgorithms(ssl_compliance_policy_t policy);
+
+/**
  * Maps a TlsProtocol proto enum to a BoringSSL version constant (e.g. TLS1_2_VERSION).
  * TLS_AUTO maps to default_version. Unknown values return default_version and log an ENVOY_BUG.
  */
@@ -441,6 +456,9 @@ std::shared_ptr<CaCertCache> getCaCertCache(Singleton::Manager& singleton_manage
 struct CertChain {
   bssl::UniquePtr<X509> leaf;
   std::vector<bssl::UniquePtr<X509>> intermediates;
+  // The CertificatePropertyList of a leading ``CERTIFICATE PROPERTIES`` block, as in
+  // draft-ietf-tls-trust-anchor-ids, or empty if the chain has none.
+  std::vector<uint8_t> properties;
 };
 using CertChainSharedPtr = std::shared_ptr<CertChain>;
 using CertChainCache = SharedPemCache<CertChain>;
