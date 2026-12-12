@@ -339,6 +339,7 @@ ServerContextImpl::ServerContextImpl(
         }
       }
     } else {
+      // The context keeps Envoy's own selection, where the SSL_CTX carries the restriction.
       ENVOY_LOG(warn, "Not using SSL_CREDENTIAL, as the signature algorithms are not supported: {}",
                 signature_algorithms.status().message());
     }
@@ -791,8 +792,8 @@ ServerContextImpl::selectTlsContext(const SSL_CLIENT_HELLO* ssl_client_hello) {
   case Ssl::SelectionResult::SelectionStatus::Success:
     if (!result.credential_candidates.empty()) {
       ASSERT(!result.staple);
-      extended_socket_info->onCertificateCandidatesSelected(
-          *result.selected_ctx, result.credential_candidates, false);
+      extended_socket_info->onCertificateCandidatesSelected(*result.selected_ctx,
+                                                            result.credential_candidates, false);
     } else {
       extended_socket_info->onCertificateSelectionCompleted(*result.selected_ctx, result.staple,
                                                             false);

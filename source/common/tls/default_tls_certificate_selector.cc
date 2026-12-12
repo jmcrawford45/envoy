@@ -188,7 +188,8 @@ DefaultTlsCertificateSelector::selectTlsContext(const SSL_CLIENT_HELLO& ssl_clie
   }
 
   const bool staple = ocsp_staple_action == Ssl::OcspStapleAction::Staple;
-  Ssl::SelectionResult result{Ssl::SelectionResult::SelectionStatus::Success, &selected_ctx, staple};
+  Ssl::SelectionResult result{Ssl::SelectionResult::SelectionStatus::Success, &selected_ctx,
+                              staple};
   if (!staple && sslCredentialEnabled()) {
     result.credential_candidates = credentialCandidates(selected_ctx, selected_from);
   }

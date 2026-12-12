@@ -46,7 +46,6 @@
 #include "test/test_common/utility.h"
 
 #include "absl/strings/str_join.h"
-#include "absl/strings/str_replace.h"
 #include "gtest/gtest.h"
 #include "openssl/bytestring.h"
 #include "openssl/crypto.h"
@@ -3588,8 +3587,6 @@ public:
         filename: "{{ test_rundir }}/test/common/tls/test_data/san_dns_ecdsa_1_key.pem"
 )EOF";
 
-  absl::Status createStatus(const std::string& yaml);
-
   TestScopedRuntime scoped_runtime_;
 };
 
@@ -3648,61 +3645,6 @@ TEST_F(SslCredentialEligibilityTest, ContextCompliancePolicy) {
 )EOF",
                                        kRsaAndEcdsaCerts)),
               testing::ElementsAre(true, true));
-}
-
-// A certificate chain that begins with a CertificatePropertyList, as returned by an ACME server.
-std::string chainWithProperties(absl::string_view properties_base64) {
-  return absl::StrCat("-----BEGIN CERTIFICATE PROPERTIES-----\n", properties_base64,
-                      "\n-----END CERTIFICATE PROPERTIES-----\n",
-                      TestEnvironment::readFileToStringForTest(TestEnvironment::substitute(
-                          "{{ test_rundir }}/test/common/tls/test_data/san_dns_rsa_1_cert.pem")));
-}
-
-absl::Status SslCredentialEligibilityTest::createStatus(const std::string& yaml) {
-  envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext tls_context;
-  TestUtility::loadFromYaml(TestEnvironment::substitute(yaml), tls_context);
-  auto cfg = *ServerContextConfigImpl::create(tls_context, factory_context_, {}, false);
-  return ServerContextImpl::create(*store_.rootScope(), *cfg, server_factory_context_, nullptr)
-      .status();
-}
-
-// A trust anchor ID in the CertificatePropertyList of a chain is set on its credential, which then
-// only serves peers that request its issuer. An empty list (``AAA=``) sets nothing.
-TEST_F(SslCredentialEligibilityTest, CertificateProperties) {
-  scoped_runtime_.mergeValues({{"envoy.reloadable_features.tls_use_ssl_credential", "true"}});
-  for (absl::string_view properties : {"AAYAAAACAQI=", "AAA="}) {
-    EXPECT_THAT(credentials(absl::StrCat(R"EOF(
-  common_tls_context:
-    tls_certificates:
-    - certificate_chain:
-        inline_string: ")EOF",
-                                         absl::StrReplaceAll(chainWithProperties(properties),
-                                                             {{"\n", "\\n"}}),
-                                         R"EOF("
-      private_key:
-        filename: "{{ test_rundir }}/test/common/tls/test_data/san_dns_rsa_1_key.pem"
-)EOF")),
-                testing::ElementsAre(true))
-        << properties;
-  }
-}
-
-// A CertificatePropertyList that BoringSSL cannot parse is a configuration error.
-TEST_F(SslCredentialEligibilityTest, MalformedCertificateProperties) {
-  scoped_runtime_.mergeValues({{"envoy.reloadable_features.tls_use_ssl_credential", "true"}});
-  // A list that claims more bytes than it has.
-  EXPECT_FALSE(createStatus(absl::StrCat(R"EOF(
-  common_tls_context:
-    tls_certificates:
-    - certificate_chain:
-        inline_string: ")EOF",
-                                         absl::StrReplaceAll(chainWithProperties("AAoAAAAC"),
-                                                             {{"\n", "\\n"}}),
-                                         R"EOF("
-      private_key:
-        filename: "{{ test_rundir }}/test/common/tls/test_data/san_dns_rsa_1_key.pem"
-)EOF"))
-                   .ok());
 }
 
 // A certificate with its own TLS parameters keeps Envoy's own selection, while the others can still

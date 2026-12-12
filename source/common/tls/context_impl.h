@@ -99,8 +99,8 @@ struct TlsContext {
   bssl::UniquePtr<SSL_CREDENTIAL> credential_;
 
   // Builds credential_ from the certificate chain and private key installed on ssl_ctx_.
-  // Builds `credential_`. `signature_algorithms` limits the algorithms the credential signs with,
-  // and is empty for BoringSSL's defaults.
+  // `signature_algorithms` limits the algorithms the credential signs with, and is empty for
+  // BoringSSL's defaults.
   absl::Status buildSslCredential(const std::vector<uint16_t>& signature_algorithms);
 #endif
 

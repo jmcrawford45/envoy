@@ -278,11 +278,12 @@ absl::StatusOr<ssl_compliance_policy_t> compliancePolicyToSslPolicy(
 absl::StatusOr<std::vector<uint16_t>> parseSignatureAlgorithms(absl::string_view signature_algs);
 
 /**
- * Returns the handshake signature algorithms that BoringSSL permits under a compliance policy, which
- * it applies to an ``SSL_CTX`` but not to the credentials added to it. Empty for a policy that does
- * not restrict them.
+ * Returns the handshake signature algorithms that BoringSSL permits under a compliance policy,
+ * which it applies to an ``SSL_CTX`` but not to the credentials added to it. Returns an error for a
+ * policy whose algorithms are not known here, which must then not be used with credentials.
  */
-std::vector<uint16_t> compliancePolicySignatureAlgorithms(ssl_compliance_policy_t policy);
+absl::StatusOr<std::vector<uint16_t>>
+compliancePolicySignatureAlgorithms(ssl_compliance_policy_t policy);
 
 /**
  * Maps a TlsProtocol proto enum to a BoringSSL version constant (e.g. TLS1_2_VERSION).
@@ -456,9 +457,6 @@ std::shared_ptr<CaCertCache> getCaCertCache(Singleton::Manager& singleton_manage
 struct CertChain {
   bssl::UniquePtr<X509> leaf;
   std::vector<bssl::UniquePtr<X509>> intermediates;
-  // The CertificatePropertyList of a leading ``CERTIFICATE PROPERTIES`` block, as in
-  // draft-ietf-tls-trust-anchor-ids, or empty if the chain has none.
-  std::vector<uint8_t> properties;
 };
 using CertChainSharedPtr = std::shared_ptr<CertChain>;
 using CertChainCache = SharedPemCache<CertChain>;

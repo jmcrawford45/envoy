@@ -982,16 +982,18 @@ TEST(CaCertCacheTest, CaCertListKeepsCacheAlive) {
 
 TEST(UtilityTest, ParseSignatureAlgorithms) {
   // The syntaxes that SSL_CTX_set1_sigalgs_list accepts parse to the same codes it would use.
-  absl::StatusOr<std::vector<uint16_t>> result = Utility::parseSignatureAlgorithms(
-      "ECDSA+SHA256:RSA-PSS+SHA384:PSS+SHA512:RSA+SHA256:rsa_pss_rsae_sha256:ecdsa_secp384r1_sha384");
+  absl::StatusOr<std::vector<uint16_t>> result =
+      Utility::parseSignatureAlgorithms("ECDSA+SHA256:RSA-PSS+SHA384:PSS+SHA512:RSA+SHA256:rsa_pss_"
+                                        "rsae_sha256:ecdsa_secp384r1_sha384");
   ASSERT_OK(result);
-  EXPECT_THAT(*result, testing::ElementsAre(SSL_SIGN_ECDSA_SECP256R1_SHA256,
-                                            SSL_SIGN_RSA_PSS_RSAE_SHA384,
-                                            SSL_SIGN_RSA_PSS_RSAE_SHA512, SSL_SIGN_RSA_PKCS1_SHA256,
-                                            SSL_SIGN_RSA_PSS_RSAE_SHA256,
-                                            SSL_SIGN_ECDSA_SECP384R1_SHA384));
+  EXPECT_THAT(*result,
+              testing::ElementsAre(SSL_SIGN_ECDSA_SECP256R1_SHA256, SSL_SIGN_RSA_PSS_RSAE_SHA384,
+                                   SSL_SIGN_RSA_PSS_RSAE_SHA512, SSL_SIGN_RSA_PKCS1_SHA256,
+                                   SSL_SIGN_RSA_PSS_RSAE_SHA256, SSL_SIGN_ECDSA_SECP384R1_SHA384));
 
-  // Anything that BoringSSL accepts, the parser accepts, and the other way around.
+#ifndef ENVOY_SSL_OPENSSL
+  // Anything that BoringSSL accepts, the parser accepts, and the other way around. OpenSSL's own
+  // list syntax differs.
   bssl::UniquePtr<SSL_CTX> ctx(SSL_CTX_new(TLS_method()));
   for (const char* input :
        {"ECDSA+SHA1", "RSA+SHA512", "ed25519", "mldsa65", "ecdsa_secp521r1_sha512", "", ":", "RSA",
@@ -1002,45 +1004,31 @@ TEST(UtilityTest, ParseSignatureAlgorithms) {
         << input;
     ERR_clear_error();
   }
+#endif
 }
 
 TEST(UtilityTest, CompliancePolicySignatureAlgorithms) {
-  EXPECT_THAT(Utility::compliancePolicySignatureAlgorithms(ssl_compliance_policy_cnsa1_202603),
-              testing::UnorderedElementsAre(SSL_SIGN_ECDSA_SECP384R1_SHA384,
-                                            SSL_SIGN_RSA_PSS_RSAE_SHA384,
-                                            SSL_SIGN_RSA_PKCS1_SHA384));
-  EXPECT_EQ(Utility::compliancePolicySignatureAlgorithms(ssl_compliance_policy_cnsa2_202603),
-            Utility::compliancePolicySignatureAlgorithms(ssl_compliance_policy_cnsa1_202603));
-  EXPECT_THAT(Utility::compliancePolicySignatureAlgorithms(ssl_compliance_policy_fips_202205),
-              testing::UnorderedElementsAre(
-                  SSL_SIGN_RSA_PKCS1_SHA256, SSL_SIGN_RSA_PKCS1_SHA384, SSL_SIGN_RSA_PKCS1_SHA512,
-                  SSL_SIGN_ECDSA_SECP256R1_SHA256, SSL_SIGN_ECDSA_SECP384R1_SHA384,
-                  SSL_SIGN_RSA_PSS_RSAE_SHA256, SSL_SIGN_RSA_PSS_RSAE_SHA384,
-                  SSL_SIGN_RSA_PSS_RSAE_SHA512));
-  EXPECT_TRUE(Utility::compliancePolicySignatureAlgorithms(ssl_compliance_policy_none).empty());
-}
-
-TEST(UtilityTest, ParseCertChainProperties) {
-  const std::string cert = TestEnvironment::readFileToStringForTest(
-      TestEnvironment::substitute("{{ test_rundir }}/test/common/tls/test_data/san_dns_cert.pem"));
-  constexpr absl::string_view block =
-      "-----BEGIN CERTIFICATE PROPERTIES-----\nAAYAAAACAQI=\n-----END CERTIFICATE PROPERTIES-----\n";
-
-  // The leading block is the CertificatePropertyList, and the chain after it loads as usual.
-  auto with_properties = parseCertChain(absl::StrCat(block, cert), "chain.pem");
-  ASSERT_OK(with_properties);
-  EXPECT_THAT((*with_properties)->properties,
-              testing::ElementsAre(0x00, 0x06, 0x00, 0x00, 0x00, 0x02, 0x01, 0x02));
-  EXPECT_NE((*with_properties)->leaf, nullptr);
-
-  auto without_properties = parseCertChain(cert, "chain.pem");
-  ASSERT_OK(without_properties);
-  EXPECT_TRUE((*without_properties)->properties.empty());
-
-  // A block that does not decode is an error.
-  EXPECT_FALSE(parseCertChain(absl::StrCat("-----BEGIN CERTIFICATE PROPERTIES-----\n!!!\n", cert),
-                              "chain.pem")
-                   .ok());
+  const auto cnsa1 =
+      Utility::compliancePolicySignatureAlgorithms(ssl_compliance_policy_cnsa1_202603);
+  ASSERT_OK(cnsa1);
+  EXPECT_THAT(*cnsa1, testing::UnorderedElementsAre(SSL_SIGN_ECDSA_SECP384R1_SHA384,
+                                                    SSL_SIGN_RSA_PSS_RSAE_SHA384,
+                                                    SSL_SIGN_RSA_PKCS1_SHA384));
+  const auto cnsa2 =
+      Utility::compliancePolicySignatureAlgorithms(ssl_compliance_policy_cnsa2_202603);
+  ASSERT_OK(cnsa2);
+  EXPECT_EQ(*cnsa2, *cnsa1);
+  const auto fips = Utility::compliancePolicySignatureAlgorithms(ssl_compliance_policy_fips_202205);
+  ASSERT_OK(fips);
+  EXPECT_THAT(*fips, testing::UnorderedElementsAre(
+                         SSL_SIGN_RSA_PKCS1_SHA256, SSL_SIGN_RSA_PKCS1_SHA384,
+                         SSL_SIGN_RSA_PKCS1_SHA512, SSL_SIGN_ECDSA_SECP256R1_SHA256,
+                         SSL_SIGN_ECDSA_SECP384R1_SHA384, SSL_SIGN_RSA_PSS_RSAE_SHA256,
+                         SSL_SIGN_RSA_PSS_RSAE_SHA384, SSL_SIGN_RSA_PSS_RSAE_SHA512));
+  // A policy without a known list is an error rather than "no restriction".
+  EXPECT_FALSE(Utility::compliancePolicySignatureAlgorithms(ssl_compliance_policy_none).ok());
+  EXPECT_FALSE(
+      Utility::compliancePolicySignatureAlgorithms(ssl_compliance_policy_wpa3_192_202304).ok());
 }
 
 } // namespace

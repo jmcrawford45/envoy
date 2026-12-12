@@ -473,11 +473,10 @@ int ContextImpl::sslCredentialTlsContextIndex() {
 
 int ContextImpl::sslSelectedLeafIndex() {
   CONSTRUCT_ON_FIRST_USE(int, []() -> int {
-    int index = SSL_get_ex_new_index(
-        0, nullptr, nullptr, nullptr,
-        [](void*, void* ptr, CRYPTO_EX_DATA*, int, long, void*) {
-          X509_free(static_cast<X509*>(ptr));
-        });
+    int index = SSL_get_ex_new_index(0, nullptr, nullptr, nullptr,
+                                     [](void*, void* ptr, CRYPTO_EX_DATA*, int, long, void*) {
+                                       X509_free(static_cast<X509*>(ptr));
+                                     });
     RELEASE_ASSERT(index >= 0, "");
     return index;
   }());
@@ -925,10 +924,10 @@ absl::StatusOr<bssl::UniquePtr<CRYPTO_BUFFER>> toCryptoBuffer(X509* cert) {
 
 absl::Status TlsContext::buildSslCredential(const std::vector<uint16_t>& signature_algorithms) {
   EVP_PKEY* private_key = SSL_CTX_get0_privatekey(ssl_ctx_.get());
-  if (cert_chain_ == nullptr || (private_key == nullptr && private_key_method_provider_ == nullptr)) {
-    return absl::InvalidArgumentError(
-        absl::StrCat("SSL_CREDENTIAL requires a certificate and private key: ",
-                     cert_chain_file_path_));
+  if (cert_chain_ == nullptr ||
+      (private_key == nullptr && private_key_method_provider_ == nullptr)) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "SSL_CREDENTIAL requires a certificate and private key: ", cert_chain_file_path_));
   }
 
   // Leaf first, then the intermediates in the order they were installed.
@@ -965,22 +964,6 @@ absl::Status TlsContext::buildSslCredential(const std::vector<uint16_t>& signatu
   if (ok && !signature_algorithms.empty()) {
     ok = SSL_CREDENTIAL_set1_signing_algorithm_prefs(credential.get(), signature_algorithms.data(),
                                                      signature_algorithms.size()) == 1;
-  }
-  // A CertificatePropertyList of 0x0000 is the empty list that a CA sends for a chain with no
-  // properties. A chain with properties is a trust anchor negotiation path and is only served to a
-  // peer that requests its issuer; a chain without them is a fallback path (see
-  // draft-ietf-tls-trust-anchor-ids, "Ordering Candidates").
-  constexpr size_t empty_property_list_size = 2;
-  if (ok && shared_cert_chain_ != nullptr &&
-      shared_cert_chain_->properties.size() > empty_property_list_size) {
-    const std::vector<uint8_t>& properties = shared_cert_chain_->properties;
-    bssl::UniquePtr<CRYPTO_BUFFER> properties_buffer(
-        CRYPTO_BUFFER_new(properties.data(), properties.size(), nullptr));
-    RELEASE_ASSERT(properties_buffer != nullptr, "");
-    ok = SSL_CREDENTIAL_set1_certificate_properties(credential.get(), properties_buffer.get()) == 1;
-    if (ok) {
-      SSL_CREDENTIAL_set_must_match_issuer(credential.get(), 1);
-    }
   }
   if (!ok) {
     return absl::InvalidArgumentError(fmt::format(

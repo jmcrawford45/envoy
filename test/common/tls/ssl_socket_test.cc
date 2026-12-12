@@ -41,7 +41,6 @@
 #include "test/common/tls/test_data/san_dns_cert_info.h"
 #include "test/common/tls/test_data/san_dns_ecdsa_1_cert_info.h"
 #include "test/common/tls/test_data/san_dns_ecdsa_2_cert_info.h"
-#include "test/common/tls/test_data/san_dns_ecdsa_2_cert_info.h"
 #include "test/common/tls/test_data/san_dns_ecdsa_p384_1_cert_info.h"
 #include "test/common/tls/test_data/san_dns_ed25519_1_cert_info.h"
 #include "test/common/tls/test_data/san_dns_rsa_1_cert_info.h"
@@ -3119,7 +3118,7 @@ TEST_P(SslSocketTest, MultiCertFallsBackToCertForServerName) {
 
 // With SSL_CREDENTIALs, BoringSSL selects among the certificates for a server name, offered in
 // Envoy's order of preference, and serves the same certificates as Envoy's own selection.
-TEST_P(SslSocketTest, SslCredentialMultiCertPreferStrongerKeys) {
+BORINGSSL_TEST_P(SslSocketTest, SslCredentialMultiCertPreferStrongerKeys) {
   TestScopedRuntime scoped_runtime;
   scoped_runtime.mergeValues({{"envoy.reloadable_features.tls_certificate_key_preference", "true"},
                               {"envoy.reloadable_features.tls_use_ssl_credential", "true"}});
@@ -3140,7 +3139,7 @@ TEST_P(SslSocketTest, SslCredentialMultiCertPreferStrongerKeys) {
 }
 
 // Without the key preference, ECDSA certificates come first in the order offered to BoringSSL.
-TEST_P(SslSocketTest, SslCredentialMultiCertPreferEcdsa) {
+BORINGSSL_TEST_P(SslSocketTest, SslCredentialMultiCertPreferEcdsa) {
   TestScopedRuntime scoped_runtime;
   scoped_runtime.mergeValues({{"envoy.reloadable_features.tls_certificate_key_preference", "false"},
                               {"envoy.reloadable_features.tls_use_ssl_credential", "true"}});
@@ -3175,7 +3174,7 @@ TEST_P(SslSocketTest, SslCredentialMultiCertPreferEcdsa) {
 
 // The configured signature algorithms limit what a credential signs with, as they do the legacy
 // certificate: an RSA certificate cannot serve a connection whose algorithms are all ECDSA.
-TEST_P(SslSocketTest, SslCredentialConfiguredSignatureAlgorithms) {
+BORINGSSL_TEST_P(SslSocketTest, SslCredentialConfiguredSignatureAlgorithms) {
   TestScopedRuntime scoped_runtime;
   scoped_runtime.mergeValues({{"envoy.reloadable_features.tls_use_ssl_credential", "true"}});
   const std::string client_ctx_yaml = R"EOF(
@@ -3189,13 +3188,14 @@ TEST_P(SslSocketTest, SslCredentialConfiguredSignatureAlgorithms) {
                                                  {"RSA-PSS+SHA256", true},
                                                  {"ecdsa_secp256r1_sha256", false}}) {
     SCOPED_TRACE(algorithms);
-    const std::string server_ctx_yaml = absl::StrCat(R"EOF(common_tls_context:
+    const std::string server_ctx_yaml =
+        absl::StrCat(R"EOF(common_tls_context:
   tls_params:
     signature_algorithms:
     - )EOF",
-                                                     algorithms, "\n",
-                                                     keyPreferenceServerCtxYaml({"san_dns_rsa_1"})
-                                                         .substr(std::string("common_tls_context:\n").size()));
+                     algorithms, "\n",
+                     keyPreferenceServerCtxYaml({"san_dns_rsa_1"})
+                         .substr(std::string("common_tls_context:\n").size()));
     TestUtilOptions test_options(client_ctx_yaml, server_ctx_yaml, expect_success, version_);
     if (!expect_success) {
       test_options.setExpectedServerStats("ssl.connection_error");
@@ -3206,7 +3206,7 @@ TEST_P(SslSocketTest, SslCredentialConfiguredSignatureAlgorithms) {
 
 // A compliance policy limits the signature algorithms of credentials as well: CNSA1 permits ECDSA
 // only with P-384.
-TEST_P(SslSocketTest, SslCredentialCompliancePolicySignatureAlgorithms) {
+BORINGSSL_TEST_P(SslSocketTest, SslCredentialCompliancePolicySignatureAlgorithms) {
   TestScopedRuntime scoped_runtime;
   scoped_runtime.mergeValues({{"envoy.reloadable_features.tls_use_ssl_credential", "true"}});
   const std::string client_ctx_yaml = R"EOF(
@@ -3217,59 +3217,16 @@ TEST_P(SslSocketTest, SslCredentialCompliancePolicySignatureAlgorithms) {
       ecdh_curves:
       - P-384
 )EOF";
-  for (const auto& [cert, expect_success] :
-       std::vector<std::pair<std::string, bool>>{{"selfsigned_ecdsa_p384", true},
-                                                 {"san_dns_ecdsa_1", false}}) {
+  for (const auto& [cert, expect_success] : std::vector<std::pair<std::string, bool>>{
+           {"selfsigned_ecdsa_p384", true}, {"san_dns_ecdsa_1", false}}) {
     SCOPED_TRACE(cert);
-    const std::string server_ctx_yaml = absl::StrCat(R"EOF(common_tls_context:
+    const std::string server_ctx_yaml = absl::StrCat(
+        R"EOF(common_tls_context:
   tls_params:
     compliance_policies:
     - CNSA1_202603
 )EOF",
-                                                     keyPreferenceServerCtxYaml({cert})
-                                                         .substr(std::string("common_tls_context:\n").size()));
-    TestUtilOptions test_options(client_ctx_yaml, server_ctx_yaml, expect_success, version_);
-    if (!expect_success) {
-      test_options.setExpectedServerStats("ssl.connection_error");
-    }
-    testUtil(test_options);
-  }
-}
-
-// A chain with certificate properties is a trust anchor negotiation path, which is only served to a
-// client that requests its issuer. A chain without them is a fallback path, served to any client.
-TEST_P(SslSocketTest, SslCredentialCertificateProperties) {
-  TestScopedRuntime scoped_runtime;
-  scoped_runtime.mergeValues({{"envoy.reloadable_features.tls_use_ssl_credential", "true"}});
-  const std::string client_ctx_yaml = R"EOF(
-  common_tls_context:
-    tls_params:
-      tls_minimum_protocol_version: TLSv1_3
-      tls_maximum_protocol_version: TLSv1_3
-)EOF";
-  const std::string cert = TestEnvironment::readFileToStringForTest(TestEnvironment::substitute(
-      "{{ test_rundir }}/test/common/tls/test_data/san_dns_rsa_1_cert.pem"));
-  const std::string negotiated_chain = absl::StrReplaceAll(
-      absl::StrCat("-----BEGIN CERTIFICATE PROPERTIES-----\nAAYAAAACAQI=\n",
-                   "-----END CERTIFICATE PROPERTIES-----\n", cert),
-      {{"\n", "\\n"}});
-  const std::string negotiated_yaml = absl::StrCat(R"EOF(
-    - certificate_chain:
-        inline_string: ")EOF",
-                                                   negotiated_chain, R"EOF("
-      private_key:
-        filename: "{{ test_rundir }}/test/common/tls/test_data/san_dns_rsa_1_key.pem"
-)EOF");
-  const std::string fallback_yaml = R"EOF(
-    - certificate_chain:
-        filename: "{{ test_rundir }}/test/common/tls/test_data/san_dns_ecdsa_1_cert.pem"
-      private_key:
-        filename: "{{ test_rundir }}/test/common/tls/test_data/san_dns_ecdsa_1_key.pem"
-)EOF";
-  for (const auto& [certificates, expect_success] : std::vector<std::pair<std::string, bool>>{
-           {negotiated_yaml, false}, {absl::StrCat(negotiated_yaml, fallback_yaml), true}}) {
-    const std::string server_ctx_yaml =
-        absl::StrCat("\n  common_tls_context:\n    tls_certificates:", certificates);
+        keyPreferenceServerCtxYaml({cert}).substr(std::string("common_tls_context:\n").size()));
     TestUtilOptions test_options(client_ctx_yaml, server_ctx_yaml, expect_success, version_);
     if (!expect_success) {
       test_options.setExpectedServerStats("ssl.connection_error");
@@ -3315,7 +3272,7 @@ BORINGSSL_TEST_P(SslSocketTest, SslCredentialPrivateKeyProvider) {
 // The local certificate of a connection, and the certificate that counts it as selected, are the
 // one that BoringSSL served rather than the one whose SSL_CTX the connection uses. The
 // certificates have different server names, so that the local certificate tells which was served.
-TEST_P(SslSocketTest, SslCredentialLocalCertificateAndSelectedStats) {
+BORINGSSL_TEST_P(SslSocketTest, SslCredentialLocalCertificateAndSelectedStats) {
   TestScopedRuntime scoped_runtime;
   scoped_runtime.mergeValues({{"envoy.reloadable_features.tls_use_ssl_credential", "true"}});
   envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext server_tls_context;
@@ -3376,7 +3333,7 @@ TEST_P(SslSocketTest, SslCredentialLocalCertificateAndSelectedStats) {
 
 // A credential carries the intermediates of its certificate chain: the client trusts only the root
 // CA, and san_dns3 is issued by an intermediate CA.
-TEST_P(SslSocketTest, SslCredentialSendsCertificateChain) {
+BORINGSSL_TEST_P(SslSocketTest, SslCredentialSendsCertificateChain) {
   TestScopedRuntime scoped_runtime;
   scoped_runtime.mergeValues({{"envoy.reloadable_features.tls_use_ssl_credential", "true"}});
   const std::string server_ctx_yaml = R"EOF(
@@ -3408,7 +3365,7 @@ TEST_P(SslSocketTest, SslCredentialSendsCertificateChain) {
 
 // A certificate with its own TLS parameters keeps Envoy's own selection, including the fallback for
 // a client that supports none of the certificates for its server name.
-TEST_P(SslSocketTest, SslCredentialKeepsFallbackForCertWithTlsParams) {
+BORINGSSL_TEST_P(SslSocketTest, SslCredentialKeepsFallbackForCertWithTlsParams) {
   TestScopedRuntime scoped_runtime;
   scoped_runtime.mergeValues({{"envoy.reloadable_features.tls_certificate_key_preference", "true"},
                               {"envoy.reloadable_features.tls_use_ssl_credential", "true"}});
@@ -6681,7 +6638,7 @@ void testSupportForSessionResumption(const std::string& server_ctx_yaml,
 } // namespace
 
 // Sessions resume on connections that offer SSL_CREDENTIALs.
-TEST_P(SslSocketTest, SslCredentialTicketSessionResumption) {
+BORINGSSL_TEST_P(SslSocketTest, SslCredentialTicketSessionResumption) {
   TestScopedRuntime scoped_runtime;
   scoped_runtime.mergeValues({{"envoy.reloadable_features.tls_use_ssl_credential", "true"}});
   const std::string server_ctx_yaml = R"EOF(

@@ -232,6 +232,29 @@ are selected by the type and size of their keys, rather than only preferring ECD
 * For QUIC, which has no access to the ClientHello yet, the client is assumed to support RSA and the curves that QUIC
   supports, but no key type other than ECDSA and RSA.
 
+Selection by BoringSSL
+^^^^^^^^^^^^^^^^^^^^^^
+
+When the runtime guard ``envoy.reloadable_features.tls_use_ssl_credential`` is set to ``true``, Envoy selects a
+certificate as described above, and then offers BoringSSL the other certificates it would have considered for the
+connection as well, in the same order of preference. BoringSSL serves the first one that the client supports, using the
+client's signature algorithms and cipher suites.
+
+* This applies to certificates without their own ``tls_params``, OCSP response or must-staple extension. A certificate
+  with any of these is selected by Envoy alone, as described above.
+* It applies when Envoy selects a certificate that the client supports, for a server name or in the full scan. When
+  Envoy falls back to a certificate that the client may not support, that certificate alone is served.
+* A private key provider, and the ``signature_algorithms`` and compliance policy of the context, apply to each
+  certificate that is offered.
+* The certificate that BoringSSL serves usually is the one that Envoy selects. One known difference is that a client
+  which does not use TLS 1.3 and offers only RSA key exchange cipher suites is served an RSA certificate even if it
+  offers no RSA signature algorithm.
+* The ``selected`` statistic of a certificate that is offered this way counts the handshakes that complete with it,
+  rather than the times it is selected.
+* The guard applies to listeners that are created or updated after it is enabled. Disabling it applies to new
+  connections on every listener.
+* QUIC listeners, contexts with a custom certificate selector or handshaker, and builds with OpenSSL are not affected.
+
 Secret discovery service (SDS)
 ------------------------------
 
